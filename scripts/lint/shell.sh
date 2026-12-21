@@ -12,6 +12,7 @@ find \
     src/os \
     src/shell \
     scripts/**/*.sh \
+    src/bin/codegraph-toggle \
     src/bin/env-backup \
     src/bin/env-backup-lib.sh \
     src/bin/env-push \

@@ -62,6 +62,7 @@ env_backup_reset_patterns() {
         target
         coverage
         .next
+        .open-next
         .nuxt
         .output
         .turbo

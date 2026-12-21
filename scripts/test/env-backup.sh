@@ -171,6 +171,7 @@ mkdir -p \
     "$PROJ/empty/dist" \
     "$PROJ/empty/build" \
     "$PROJ/empty/.next" \
+    "$PROJ/empty/.open-next" \
     "$PROJ/empty/.git" \
     "$ADATA/client/app" \
     "$ADATA/other" \
@@ -198,6 +199,7 @@ printf '%s\n' "nested" > "$PROJ/empty/node_modules/pkg/.env"
 printf '%s\n' "dist" > "$PROJ/empty/dist/.env"
 printf '%s\n' "build" > "$PROJ/empty/build/.env"
 printf '%s\n' "next" > "$PROJ/empty/.next/.env"
+printf '%s\n' "opennext" > "$PROJ/empty/.open-next/.env"
 printf '%s\n' "gitdir" > "$PROJ/empty/.git/.env"
 printf '%s\n' "$MARKER adata" > "$ADATA/client/app/.env"
 printf '%s\n' "other" > "$ADATA/other/.env.fallback"
@@ -236,7 +238,7 @@ printf '%s\n' "$dry" | grep -q 'include	home	my project/.env' || fail "dry-run m
 printf '%s\n' "$dry" | grep -q 'include	home	client/app/.env.evidence' || fail "dry-run missed .env.evidence"
 printf '%s\n' "$dry" | grep -q 'include	home	client/app/.dev.vars' || fail "dry-run missed .dev.vars"
 printf '%s\n' "$dry" | grep -q 'would write a snapshot' || fail "dry-run should want a snapshot"
-if printf '%s\n' "$dry" | grep -q 'node_modules\|/\.git/\|empty/dist\|empty/build\|empty/.next\|\.example\|\.sample\|\.template\|\.dist'; then
+if printf '%s\n' "$dry" | grep -q 'node_modules\|/\.git/\|empty/dist\|empty/build\|empty/.next\|empty/.open-next\|\.example\|\.sample\|\.template\|\.dist'; then
     fail "dry-run included a pruned or template file: $dry"
 fi
 [ "$(snapshot_count)" = "0" ] || fail "dry-run wrote a snapshot"
@@ -354,7 +356,12 @@ grep -q 'vault-secret' "$PROJ/from-vault/.env" || fail "migrate --apply did not 
 # LaunchAgent plist renders without launchctl.
 plist="$("$BIN" install-agent --print)"
 printf '%s\n' "$plist" | grep -q '<key>StartOnMount</key>' || fail "plist missing StartOnMount"
-printf '%s\n' "$plist" | grep -q '/Volumes/ADATA-GFELIZOLA' || fail "plist missing ADATA watch"
+printf '%s\n' "$plist" | grep -q '<key>StartCalendarInterval</key>' || fail "plist missing StartCalendarInterval"
+printf '%s\n' "$plist" | grep -q '<integer>9</integer>' || fail "plist missing 09:15 hour"
+printf '%s\n' "$plist" | grep -q '<integer>15</integer>' || fail "plist missing 09:15 minute"
+if printf '%s\n' "$plist" | grep -q 'WatchPaths'; then
+    fail "plist should not include WatchPaths"
+fi
 printf '%s\n' "$plist" | grep -q 'backup' || fail "plist missing backup command"
 printf '%s\n' "$plist" | grep -q -- '--unattended' || fail "plist missing --unattended"
 printf '%s\n' "$plist" | grep -q 'Library/Logs/env-backup.log' || fail "plist missing log path"
