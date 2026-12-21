@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# codegraph-toggle.sh — liga/desliga o CodeGraph (MCP) no Cursor ou no Claude Code, sem commitar nada.
+#
+#   codegraph-toggle.sh on     [opcoes]   liga (indexa se preciso, registra o MCP e a regra "agent requested")
+#   codegraph-toggle.sh off    [opcoes]   desliga (remove MCP e regra; o indice fica para religar rapido)
+#   codegraph-toggle.sh status [opcoes]   mostra o estado
+#
+# Opcoes:
+#   --agent cursor|claude|all   (padrao: cursor)
+#   --scope project|global      Cursor: .cursor/mcp.json do projeto (padrao) ou ~/.cursor/mcp.json
+#   --dir PATH                  projeto (padrao: raiz do repo git do diretorio atual)
+#   --no-rule                   nao cria a regra .cursor/rules/codegraph.mdc
+#   --no-index                  nao roda `codegraph init` se faltar o indice
+#   --purge                     (off) apaga tambem o indice .codegraph/
+#   --allow-version             aceita versao diferente da fixada
+#
+# Formatos usados (docs do Cursor e do Claude Code):
+#   Cursor: {"mcpServers": {"codegraph": {"type":"stdio","command":..., "args":[...], "env":{...}}}}
+#           em <projeto>/.cursor/mcp.json ou ~/.cursor/mcp.json; ${workspaceFolder} = pasta que contem .cursor/mcp.json
+#   Regra:  .cursor/rules/codegraph.mdc com frontmatter description + alwaysApply:false (sem globs) = "Apply Intelligently"
+#   Claude: claude mcp add --scope local ... / claude mcp remove ... (escopo local = privado, fora do repo)
+#
+# Nada vai para o git: os arquivos do projeto sao adicionados a .git/info/exclude (local, nao versionado).
+set -euo pipefail
+
+PINNED_VERSION="1.6.7"
+MARK="managed by codegraph-toggle"
+ACTION="${1:-}"
+# shellcheck disable=SC2015
+[ $# -gt 0 ] && shift || true
+AGENT="cursor"; SCOPE="project"; DIR=""; RULE=1; INDEX=1; PURGE=0; ALLOW_VERSION=0
+
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+die() { echo "erro: $*" >&2; exit 1; }
+say() { echo "[codegraph] $*"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --agent) AGENT="${2:-}"; shift 2;;
+    --scope) SCOPE="${2:-}"; shift 2;;
+    --dir) DIR="${2:-}"; shift 2;;
+    --no-rule) RULE=0; shift;;
+    --no-index) INDEX=0; shift;;
+    --purge) PURGE=1; shift;;
+    --allow-version) ALLOW_VERSION=1; shift;;
+    -h|--help) usage 0;;
+    *) die "opcao desconhecida: $1";;
+  esac
+done
+case "$ACTION" in on|off|status) ;; -h|--help|help) usage 0;; *) usage 1;; esac
+case "$AGENT" in cursor|claude|all) ;; *) die "--agent deve ser cursor, claude ou all";; esac
+case "$SCOPE" in project|global) ;; *) die "--scope deve ser project ou global";; esac
+
+# ---- raiz do projeto ----
+[ -n "$DIR" ] || DIR="$PWD"
+[ -d "$DIR" ] || die "diretorio inexistente: $DIR"
+ROOT="$(cd "$DIR" && (git rev-parse --show-toplevel 2>/dev/null || pwd))"
+IS_GIT=0; (cd "$ROOT" && git rev-parse --git-dir >/dev/null 2>&1) && IS_GIT=1
+
+# ---- JSON via node (ou python3) ----
+json_edit() { # json_edit <arquivo> set|unset|has
+  local file="$1" op="$2"
+  if command -v node >/dev/null 2>&1; then
+    CG_FILE="$file" CG_OP="$op" CG_ENTRY="${CG_ENTRY:-}" node -e '
+      const fs=require("fs"); const f=process.env.CG_FILE, op=process.env.CG_OP;
+      let cfg={}, existed=fs.existsSync(f);
+      if(existed){ const t=fs.readFileSync(f,"utf8").trim(); if(t){ try{cfg=JSON.parse(t)}catch(e){console.error("JSON invalido em "+f+": "+e.message); process.exit(3)} } }
+      if(typeof cfg!=="object"||cfg===null||Array.isArray(cfg)){console.error("formato inesperado em "+f); process.exit(3)}
+      const has=!!(cfg.mcpServers&&cfg.mcpServers.codegraph);
+      if(op==="has"){ console.log(has?"on":"off"); process.exit(0) }
+      if(op==="set"){
+        if(existed&&!fs.existsSync(f+".bak-codegraph")) fs.copyFileSync(f,f+".bak-codegraph");
+        cfg.mcpServers=cfg.mcpServers||{}; cfg.mcpServers.codegraph=JSON.parse(process.env.CG_ENTRY);
+      } else if(op==="unset"){
+        if(!has){ console.log("noop"); process.exit(0) }
+        delete cfg.mcpServers.codegraph; if(Object.keys(cfg.mcpServers).length===0) delete cfg.mcpServers;
+        if(Object.keys(cfg).length===0){ fs.unlinkSync(f); console.log("removed-file"); process.exit(0) }
+      }
+      fs.mkdirSync(require("path").dirname(f),{recursive:true});
+      const tmp=f+".tmp-"+process.pid; fs.writeFileSync(tmp,JSON.stringify(cfg,null,2)+"\n"); fs.renameSync(tmp,f); console.log("ok");
+    '
+  elif command -v python3 >/dev/null 2>&1; then
+    CG_FILE="$file" CG_OP="$op" CG_ENTRY="${CG_ENTRY:-}" python3 - <<'PY'
+import json, os, sys, shutil
+f=os.environ["CG_FILE"]; op=os.environ["CG_OP"]; cfg={}; existed=os.path.exists(f)
+if existed:
+    t=open(f).read().strip()
+    if t:
+        try: cfg=json.loads(t)
+        except Exception as e: sys.stderr.write("JSON invalido em %s: %s\n"%(f,e)); sys.exit(3)
+if not isinstance(cfg,dict): sys.stderr.write("formato inesperado em %s\n"%f); sys.exit(3)
+has=bool(cfg.get("mcpServers",{}).get("codegraph"))
+if op=="has": print("on" if has else "off"); sys.exit(0)
+if op=="set":
+    if existed and not os.path.exists(f+".bak-codegraph"): shutil.copyfile(f,f+".bak-codegraph")
+    cfg.setdefault("mcpServers",{})["codegraph"]=json.loads(os.environ["CG_ENTRY"])
+elif op=="unset":
+    if not has: print("noop"); sys.exit(0)
+    del cfg["mcpServers"]["codegraph"]
+    if not cfg["mcpServers"]: del cfg["mcpServers"]
+    if not cfg: os.unlink(f); print("removed-file"); sys.exit(0)
+os.makedirs(os.path.dirname(f),exist_ok=True)
+tmp=f+".tmp-%d"%os.getpid(); open(tmp,"w").write(json.dumps(cfg,indent=2)+"\n"); os.replace(tmp,f); print("ok")
+PY
+  else
+    die "preciso de node ou python3 para editar o JSON"
+  fi
+}
+
+cursor_cfg_path() { if [ "$SCOPE" = global ]; then echo "$HOME/.cursor/mcp.json"; else echo "$ROOT/.cursor/mcp.json"; fi; }
+rule_path() { echo "$ROOT/.cursor/rules/codegraph.mdc"; }
+
+cursor_entry() { # entrada MCP (segura: sem telemetria, sem checagem de update)
+  # projeto: caminho absoluto (como o instalador do CodeGraph faz no modo local);
+  # global: ${workspaceFolder} (o Cursor expande para o workspace aberto).
+  local path_arg
+  # shellcheck disable=SC2016
+  if [ "$SCOPE" = global ]; then path_arg='${workspaceFolder}'; else path_arg="$ROOT"; fi
+  printf '{"type":"stdio","command":"codegraph","args":["serve","--mcp","--no-telemetry","--path","%s"],"env":{"DO_NOT_TRACK":"1","CODEGRAPH_TELEMETRY":"0","CODEGRAPH_NO_UPDATE_CHECK":"1"}}' "$path_arg"
+}
+
+write_rule() {
+  local f; f="$(rule_path)"; mkdir -p "$(dirname "$f")"
+  cat > "$f" <<'RULE'
+---
+description: Quando usar (e quando NAO usar) o CodeGraph (codegraph_explore e CLI codegraph) para navegar no codigo do projeto
+alwaysApply: false
+---
+<!-- managed by codegraph-toggle -->
+# CodeGraph: quando usar
+
+USE `codegraph_explore` (MCP) quando a tarefa exigir:
+- entender um fluxo que cruza 3+ arquivos (rota -> use case -> servico -> evento/webhook/fila);
+- onboarding num modulo desconhecido e grande;
+- ver o impacto de uma mudanca antes de editar.
+Cite simbolos exatos na consulta (ex.: `WithdrawCreateUsecase.execute`). Uma chamada devolve ~6k tokens de codigo + caminho de chamadas; 1 ou 2 chamadas bastam, nao confirme com grep o que ele devolveu.
+
+PREFIRA a CLI no terminal para consultas estruturais baratas (centenas de tokens):
+- `codegraph callers <Simbolo>` / `codegraph impact <Simbolo>`
+- `codegraph affected -q -f "*.spec.ts" <arquivos alterados>` (testes unitarios afetados; adicione `--cross-tier` se houver eventos/filas)
+
+NAO USE (use Read com offset/limit ou rg):
+- quando ja sabe o arquivo e o simbolo, ou a mudanca e pontual em 1 arquivo;
+- busca por texto, mensagem de erro, constante ou regra de negocio (busca lexical: rg e mais barato e preciso);
+- modulos pequenos (menos de ~15 arquivos) ou repos pequenos.
+
+Se a resposta trouxer aviso de index desatualizado, leia o arquivo citado direto. Se disser que o projeto nao esta indexado, pare de usar o CodeGraph nesta sessao.
+RULE
+}
+
+add_exclude() { # add_exclude <linha...>
+  [ "$IS_GIT" = 1 ] || return 0
+  local ex; ex="$(cd "$ROOT" && git rev-parse --git-path info/exclude)"; case "$ex" in /*) ;; *) ex="$ROOT/$ex";; esac
+  mkdir -p "$(dirname "$ex")"; touch "$ex"
+  local l; for l in "$@"; do grep -qxF "$l" "$ex" 2>/dev/null || echo "$l" >> "$ex"; done
+}
+
+version_check() {
+  command -v codegraph >/dev/null 2>&1 || die "codegraph nao encontrado. Instale: npm i -g @colbymchenry/codegraph@${PINNED_VERSION}"
+  local v; v="$(codegraph --version 2>/dev/null | tr -d '[:space:]')"
+  if [ "$v" != "$PINNED_VERSION" ] && [ "$ALLOW_VERSION" != 1 ]; then
+    die "versao $v instalada, esperada $PINNED_VERSION. Rode: npm i -g @colbymchenry/codegraph@${PINNED_VERSION} (ou use --allow-version)"
+  fi
+}
+
+safe_env() { DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 "$@"; }
+
+tracked() { [ "$IS_GIT" = 1 ] && (cd "$ROOT" && git ls-files --error-unmatch "$1" >/dev/null 2>&1); }
+
+do_on_cursor() {
+  local cfg; cfg="$(cursor_cfg_path)"
+  if [ "$SCOPE" = project ]; then
+    local rel=".cursor/mcp.json"
+    if tracked "$rel"; then die "$rel e versionado neste repo; use --scope global ou nao altere (nada foi modificado)"; fi
+    if [ "$RULE" = 1 ] && tracked ".cursor/rules/codegraph.mdc"; then die ".cursor/rules/codegraph.mdc e versionado neste repo (nada foi modificado)"; fi
+    add_exclude ".cursor/mcp.json" ".cursor/mcp.json.bak-codegraph" ".cursor/rules/codegraph.mdc" ".codegraph/"
+  fi
+  CG_ENTRY="$(cursor_entry)" json_edit "$cfg" set >/dev/null
+  say "Cursor: MCP 'codegraph' ligado em $cfg"
+  if [ "$RULE" = 1 ] && [ "$SCOPE" = project ]; then write_rule; say "Cursor: regra 'agent requested' criada em $(rule_path)"; fi
+  if [ "$RULE" = 1 ] && [ "$SCOPE" = global ]; then say "aviso: regras do Cursor sao por projeto; a regra nao foi criada no escopo global (use --scope project)"; fi
+  say "Reinicie o Cursor (ou recarregue a janela) para o MCP entrar em vigor."
+}
+do_off_cursor() {
+  local cfg r; cfg="$(cursor_cfg_path)"
+  if [ -f "$cfg" ]; then
+    if [ "$SCOPE" = project ] && tracked ".cursor/mcp.json"; then die ".cursor/mcp.json e versionado; nao alterei"; fi
+    r="$(json_edit "$cfg" unset)"; say "Cursor: MCP em $cfg -> $r"
+    rm -f "$cfg.bak-codegraph"
+  else say "Cursor: $cfg nao existe (ja desligado)"; fi
+  if [ "$SCOPE" = project ] && [ -f "$(rule_path)" ]; then
+    if grep -q "$MARK" "$(rule_path)"; then rm -f "$(rule_path)"; say "Cursor: regra removida"; else say "aviso: $(rule_path) nao foi criada por este script; mantida"; fi
+  fi
+  if [ "$SCOPE" = project ]; then rmdir "$ROOT/.cursor/rules" "$ROOT/.cursor" 2>/dev/null || true; fi
+}
+status_cursor() {
+  local p g
+  p="off"; [ -f "$ROOT/.cursor/mcp.json" ] && p="$(json_edit "$ROOT/.cursor/mcp.json" has 2>/dev/null || echo erro)"
+  g="off"; [ -f "$HOME/.cursor/mcp.json" ] && g="$(json_edit "$HOME/.cursor/mcp.json" has 2>/dev/null || echo erro)"
+  echo "cursor.projeto : $p   ($ROOT/.cursor/mcp.json)"
+  echo "cursor.global  : $g   ($HOME/.cursor/mcp.json)"
+  if [ -f "$(rule_path)" ]; then echo "cursor.regra   : presente ($(rule_path))"; else echo "cursor.regra   : ausente"; fi
+  if tracked ".cursor/mcp.json"; then echo "aviso          : .cursor/mcp.json e VERSIONADO neste repo"; fi
+  if [ "$p" = on ] || [ "$g" = on ]; then echo "STATE(cursor)  : on"; else echo "STATE(cursor)  : off"; fi
+}
+
+do_on_claude() {
+  command -v claude >/dev/null 2>&1 || die "CLI 'claude' nao encontrada"
+  # --env antes de --transport (o nome do servidor nao pode vir logo apos --env); '--' separa o comando
+  (cd "$ROOT" && claude mcp add --scope local --env DO_NOT_TRACK=1 --env CODEGRAPH_TELEMETRY=0 --env CODEGRAPH_NO_UPDATE_CHECK=1 \
+     --transport stdio codegraph -- codegraph serve --mcp --no-telemetry --path "$ROOT")
+  say "Claude Code: MCP 'codegraph' ligado (escopo local: privado a voce neste projeto, fora do repo)"
+}
+do_off_claude() {
+  command -v claude >/dev/null 2>&1 || die "CLI 'claude' nao encontrada"
+  (cd "$ROOT" && claude mcp remove --scope local codegraph) || say "Claude Code: nada a remover"
+  say "Claude Code: MCP 'codegraph' desligado"
+}
+status_claude() {
+  if command -v claude >/dev/null 2>&1; then
+    if (cd "$ROOT" && claude mcp get codegraph >/dev/null 2>&1); then echo "STATE(claude)  : on"; else echo "STATE(claude)  : off"; fi
+  else echo "STATE(claude)  : (CLI claude ausente)"; fi
+}
+
+do_status_common() {
+  echo "projeto        : $ROOT"
+  if command -v codegraph >/dev/null 2>&1; then
+    local v; v="$(codegraph --version 2>/dev/null | tr -d '[:space:]')"
+    if [ "$v" = "$PINNED_VERSION" ]; then echo "versao         : $v (ok, fixada)"; else echo "versao         : $v (ESPERADA $PINNED_VERSION)"; fi
+  else echo "versao         : codegraph nao instalado"; fi
+  if [ -d "$ROOT/.codegraph" ]; then
+    echo "indice         : $(du -sh "$ROOT/.codegraph" 2>/dev/null | cut -f1) em $ROOT/.codegraph"
+  else echo "indice         : ausente (rode: codegraph init)"; fi
+  echo "telemetria     : DO_NOT_TRACK/CODEGRAPH_TELEMETRY=0 vao no env da entrada MCP e do 'init'"
+  local n
+  # shellcheck disable=SC2009
+  n="$(ps -eo args 2>/dev/null | grep -c '[c]odegraph.* serve' || true)"
+  echo "processos mcp  : ${n:-0} (o daemon de watcher encerra sozinho apos ~5 min sem uso)"
+}
+
+case "$ACTION" in
+  on)
+    version_check
+    if [ "$INDEX" = 1 ] && [ ! -d "$ROOT/.codegraph" ]; then
+      say "indexando $ROOT (codegraph init)..."; (cd "$ROOT" && safe_env codegraph init) >/dev/null
+      say "indice criado."
+    fi
+    [ "$AGENT" = cursor ] || [ "$AGENT" = all ] && do_on_cursor
+    [ "$AGENT" = claude ] || [ "$AGENT" = all ] && do_on_claude
+    ;;
+  off)
+    [ "$AGENT" = cursor ] || [ "$AGENT" = all ] && do_off_cursor
+    [ "$AGENT" = claude ] || [ "$AGENT" = all ] && do_off_claude
+    if [ "$PURGE" = 1 ] && [ -d "$ROOT/.codegraph" ]; then rm -rf "$ROOT/.codegraph"; fi
+    if [ "$AGENT" != claude ]; then say "Reinicie o Cursor (ou recarregue a janela) para o MCP sair da lista."; fi
+    if [ "$PURGE" = 1 ]; then say "indice removido: religar vai reindexar (~12 s no TrinoCore)."; else say "indice mantido (religar e instantaneo)."; fi
+    ;;
+  status)
+    do_status_common
+    [ "$AGENT" = cursor ] || [ "$AGENT" = all ] && status_cursor
+    [ "$AGENT" = claude ] || [ "$AGENT" = all ] && status_claude
+    ;;
+esac
+exit 0

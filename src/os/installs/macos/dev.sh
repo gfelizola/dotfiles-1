@@ -25,6 +25,19 @@ brew_install "Semgrep" "semgrep"
 brew_install "Ruby" "ruby"
 brew_install "Python 3.13" "python@3.13"
 brew_install "uv" "uv"
+
+# google-colab-cli installs the `colab` command into ~/.local/bin.
+# That directory is already prepended from bash_exports.
+if cmd_exists "colab" || [ -x "${HOME}/.local/bin/colab" ]; then
+    print_success "Google Colab CLI"
+elif cmd_exists "uv"; then
+    execute \
+        "uv tool install google-colab-cli" \
+        "Google Colab CLI"
+else
+    print_error "Google Colab CLI ('uv' is not installed)"
+fi
+
 brew_install "gitleaks" "gitleaks"
 brew_install "Flutter Version Manager" "fvm" "" "leoafarias/fvm"
 

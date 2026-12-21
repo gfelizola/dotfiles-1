@@ -267,9 +267,8 @@ env-backup install-agent
 env-backup uninstall-agent
 ```
 
-The agent runs at 09:15, when any volume mounts, and when
-`/Volumes/ADATA-GFELIZOLA` changes. It calls Homebrew bash when
-that exists. Logs:
+The agent runs at 09:15 and when any volume mounts. It calls
+Homebrew bash when that exists. Logs:
 
 ```text
 ~/Library/Logs/env-backup.log

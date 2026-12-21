@@ -28,6 +28,12 @@ load_dart_completion() {
         . "$dart_script"
     fi
 
+    # Dart CLI tools such as shorebird register their completion here.
+    if [ -r "${completion_dir}/bash-config.bash" ]; then
+        # shellcheck disable=SC1090,SC1091
+        . "${completion_dir}/bash-config.bash"
+    fi
+
     if [ -r "$flutter_script" ]; then
         # shellcheck disable=SC1090
         . "$flutter_script"
